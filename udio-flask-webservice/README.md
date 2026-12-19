@@ -37,7 +37,7 @@ Recording stops after the last one.
 
 While recording, the panel shows what is happening: the current song and position, the sound level, each song's state, the number of songs saved, the time left and the folder. If a song won't be saved, it says why and offers to restart it. **Stop recording** ends the session and discards the song that is playing.
 
-Songs are saved as MP3 in `Music/Suno/<album>` in your home folder, with track number, album, year, genre, description, lyrics and artwork. An existing file is never replaced; a second take gets a number.
+Songs are saved as MP3 in `Music/Suno/<album>` in your home folder, with track number and total, album, year, genre, description, lyrics and the song's own artwork. The album cover is saved next to them as `folder.jpg`, for players that show one picture per album. An existing file is never replaced; a second take gets a number.
 
 - Recording runs in real time. You can use other tabs meanwhile.
 - A song is only saved if it plays from start to end. Skipping, seeking or changing the volume in Suno's player discards it. Play it again to record it. Pausing is fine, and so is changing the system volume.

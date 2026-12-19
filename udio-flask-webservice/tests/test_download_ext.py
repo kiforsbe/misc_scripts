@@ -163,10 +163,16 @@ class TestRecordings(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn(b"['https://suno.com', 'https://www.suno.com']", page.data)
 
+    def test_damaged_artwork_is_left_out(self):
+        damaged = b'\x89PNG\r\n\x1a\n' + bytes(64)
+        with self.assertLogs(level='ERROR'):
+            self.assertEqual(service.build_cover_art_variants(damaged), (None, None))
+
     def test_incomplete_details_are_rejected(self):
         good = {'title': 'One', 'lead': 0, 'duration': 1, 'volume': 1}
         for change in ({'title': ''}, {'lead': -1}, {'duration': 0}, {'volume': 0}, {'volume': '1'},
-                       {'duration': float('nan')}, {'track_number': 0}):
+                       {'duration': float('nan')}, {'track_number': 0},
+                       {'track_number': 3, 'track_total': 2}, {'track_number': 3, 'track_total': '9'}):
             response = self.post({**good, **change})
             self.assertEqual((response.status_code, response.json['error']), (400, 'Invalid recording details.'))
 
@@ -179,16 +185,31 @@ class TestRecordings(unittest.TestCase):
             subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
                             "aevalsrc='0.05*sin(2*PI*440*t)*(lt(t,0.1)+between(t,0.5,2.5)+gt(t,2.9))':s=48000:d=3.5",
                             '-c:a', 'pcm_f32le', str(source)], check=True)
-            track = {**song('One'), 'album': 'A/B', 'track_number': 2, 'lead': 0.4, 'duration': 2, 'volume': 0.1}
-            first = self.post(track, source.read_bytes())
-            second = self.post(track, source.read_bytes())
+            art = {}
+            for name, colour in (('song', 'red'), ('album', 'blue')):
+                image = BytesIO()
+                Image.new('RGB', (40, 40), colour).save(image, 'PNG')
+                art[f'https://cdn.example/{name}'] = image.getvalue()
+            track = {**song('One'), 'album': 'A/B', 'track_number': 2, 'track_total': 9,
+                     'image_url': 'https://cdn.example/song', 'album_image_url': 'https://cdn.example/album', 'lead': 0.4, 'duration': 2, 'volume': 0.1}
+            with patch.object(service.requests, 'get', side_effect=lambda url, **_: media(art[url])):
+                first = self.post(track, source.read_bytes())
+                second = self.post(track, source.read_bytes())
             self.assertEqual((first.status_code, second.status_code), (200, 200), first.data)
             names = sorted(str(path.relative_to(folder)) for path in Path(folder).rglob('*.mp3'))
             self.assertEqual(names, [str(Path('A-B', '02 - Artist - One (2).mp3')), str(Path('A-B', '02 - Artist - One.mp3'))])
             saved = Path(folder, 'A-B', '02 - Artist - One.mp3')
             self.assertAlmostEqual(service.MP3(saved).info.length, 2, delta=0.3)
             tags = ID3(saved)
-            self.assertEqual((str(tags['TIT2']), str(tags['TALB']), int(str(tags['TRCK']))), ('One', 'A/B', 2))
+            self.assertEqual((str(tags['TIT2']), str(tags['TALB'])), ('One', 'A/B'))
+            self.assertEqual(list(map(int, str(tags['TRCK']).split('/'))), [2, 9])
+            # Each song keeps its own picture. Players that show one per album use folder.jpg.
+            pictures = tags.getall('APIC')
+            self.assertEqual([int(picture.type) for picture in pictures], [3])
+            red, _, blue = Image.open(BytesIO(pictures[0].data)).convert('RGB').getpixel((20, 20))
+            self.assertGreater(red, blue)
+            red, _, blue = Image.open(Path(folder, 'A-B', 'folder.jpg')).convert('RGB').getpixel((20, 20))
+            self.assertGreater(blue, red)
             level = subprocess.run(['ffmpeg', '-i', str(saved), '-af', 'volumedetect', '-f', 'null', '-'],
                                    capture_output=True, text=True).stderr
             self.assertIn('max_volume: -6.', level)  # 0.05 recorded at 10% volume is 0.5

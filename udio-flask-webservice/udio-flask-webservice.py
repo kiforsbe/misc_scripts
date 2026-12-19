@@ -147,6 +147,13 @@ def build_cover_art_variants(image_data: bytes | None) -> tuple[bytes | None, by
         return None, None
 
     original_cover = convert_to_jpeg(image_data)
+    try:
+        with Image.open(BytesIO(original_cover)) as image:
+            square = image.width == image.height
+    except OSError:
+        return None, None
+    if square:
+        return original_cover, None  # A second copy would only add size.
     cropped_cover = crop_cover_to_square_jpeg(original_cover)
     return cropped_cover, original_cover
 
@@ -401,6 +408,13 @@ def new_file(track, number):
     return path
 
 
+def save_album_cover(path, url):
+    """Many players show one picture per album, and use the first song's unless they find this file."""
+    cover = None if path.exists() else get_cover({'image_url': url})
+    if cover:
+        path.write_bytes(convert_to_jpeg(cover))
+
+
 @app.get('/suno')
 def suno_window():
     """Receive recordings from a Suno page. Ad blockers stop it from calling this helper itself."""
@@ -416,11 +430,12 @@ def save_recording():
     try:
         track = json.loads(request.form['track'])
         audio = request.files['audio']
-        number = track.get('track_number')
+        number, total = track.get('track_number'), track.get('track_total')
         valid = (isinstance(track.get('title'), str) and track['title']
                  and is_number(track.get('lead'), 0) and is_number(track.get('duration'), 0.1, 3600)
                  and is_number(track.get('volume'), 0.001, 1)
-                 and (number is None or (type(number) is int and number > 0)))
+                 and (number is None or (type(number) is int and number > 0))
+                 and (total is None or (type(total) is int and total >= (number or 1))))
     except (KeyError, ValueError, AttributeError):
         valid = False
     if not valid:
@@ -438,7 +453,7 @@ def save_recording():
                             '-c:a', 'libmp3lame', '-q:a', '0', str(output)], capture_output=True, check=True)
             if MP3(output).info.length < track['duration'] - 2:
                 return {'error': 'The recording is shorter than the song.'}, 422
-            tag_track(output, track, number)
+            tag_track(output, track, number, total)
         except FileNotFoundError:
             return {'error': 'FFmpeg is not installed.'}, 500
         except (subprocess.CalledProcessError, MutagenError):
@@ -448,6 +463,7 @@ def save_recording():
             return {'error': str(error)}, error.status
         path = new_file(track, number)
         shutil.move(output, path)
+        save_album_cover(path.with_name('folder.jpg'), track.get('album_image_url'))
     return {'saved': str(path)}, 200
 
 

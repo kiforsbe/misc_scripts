@@ -39,7 +39,7 @@ test('long Next.js text references count UTF-8 bytes and can cross script bounda
         'a1:' + JSON.stringify(row) + '\n';
     const tracks = pageRecords([script(text.slice(0, 9)), script(text.slice(9))]);
     assert.equal(tracks.length, 1);
-    const song = sunoSong(tracks[0], 'Album');
+    const song = sunoSong(tracks[0], { name: 'Album' });
     assert.equal(song.lyrics, lyrics);
     assert.equal(song.album, 'Album');
     assert.equal(song.artist, 'Artist');
@@ -54,7 +54,7 @@ const page = clips => pageRecords([script('1:' + JSON.stringify({
 }) + '\n')]);
 
 test('an album lists only your own songs, with their position on the album', async () => {
-    const albums = [{ id: 'other', name: 'Other' }, { id: 'album', name: 'Mine' }];
+    const albums = [{ id: 'other', name: 'Other' }, { id: 'album', name: 'Mine', image_url: 'https://cdn.example/album.jpeg' }];
     const pages = { '/album/album': page([
         { ...clip, id: 'a', albums, action_config: mine },
         { ...clip, id: 'b', albums },
@@ -62,7 +62,9 @@ test('an album lists only your own songs, with their position on the album', asy
     ]) };
     const songs = await sunoSongs({ kind: 'album', id: 'album' }, async path => pages[path]);
     assert.deepEqual([...songs.keys()], ['a', 'c']);
-    assert.deepEqual([songs.get('c').album, songs.get('c').track_number], ['Mine', 3]);
+    const { album, track_number, track_total, image_url, album_image_url } = songs.get('c');
+    assert.deepEqual([album, track_number, track_total], ['Mine', 3, 3]);
+    assert.deepEqual([image_url, album_image_url], [clip.image_large_url, 'https://cdn.example/album.jpeg']);
     assert.ok(!JSON.stringify([...songs.values()]).includes('.m4a'));
 });
 
@@ -81,7 +83,8 @@ test('a single song finds its album, and still works without one', async () => {
         if (path.startsWith('/album/')) throw new Error('HTTP 500');
         return page([song]);
     });
-    assert.deepEqual([alone.get('song-id').album, alone.get('song-id').track_number], ['Mine', undefined]);
+    const { album, track_number, track_total } = alone.get('song-id');
+    assert.deepEqual([album, track_number, track_total], ['Mine', undefined, undefined]);
 });
 
 // A stand-in for the page's audio element and for MediaRecorder.

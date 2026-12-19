@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Add Download Button to Udio and Flow Music Song Pages
 // @namespace    http://tampermonkey.net/
-// @version      0.17.0
+// @version      0.17.1
 // @description  Download and tag Udio, Riffusion and Flow Music songs and Flow Music playlists, and record and tag your own Suno songs while they play.
 // @match        https://suno.com/*
 // @match        https://www.suno.com/*
@@ -143,13 +143,15 @@
         return Boolean(clip.action_config?.actions?.some(a => a.action_type === 'delete_song'));
     }
 
-    function sunoSong(clip, album, number) {
+    function sunoSong(clip, album, number, total) {
         return {
             image_url: clip.image_large_url || clip.image_url || '',
             artist: clip.display_name || clip.handle || '',
             title: clip.title || 'Untitled',
-            album: album || 'Suno',
+            album: album?.name || 'Suno',
+            album_image_url: album?.image_url || '',
             track_number: number || undefined,
+            track_total: number ? total : undefined,
             length: clip.metadata?.duration || 0,
             year: clip.created_at?.slice(0, 4) || '',
             canonical: 'https://suno.com/song/' + clip.id,
@@ -171,8 +173,8 @@
                 const tracks = album.id === id ? clips : await load('/album/' + album.id).catch(() => []);
                 orders.set(album.id, tracks.map(t => t.id));
             }
-            const number = album ? orders.get(album.id).indexOf(clip.id) + 1 : 0;
-            songs.set(clip.id, sunoSong(clip, album?.name, number));
+            const order = orders.get(album?.id) || [];
+            songs.set(clip.id, sunoSong(clip, album, order.indexOf(clip.id) + 1, order.length));
         }
         return songs;
     }
