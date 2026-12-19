@@ -594,7 +594,7 @@ Simple merge a bunch of audio files into one single output file. Just drag all t
 - tqdm
 
 ### udio-flask-webservice.py (udio-download_ext-button.user.js)
-A flask web service that adds metadata including cover art to song files downloaded from Udio or Riffusion. Comes with user scripts (e.g. Tampermonkey) that add a "Download with metadata" button to the song pages, calling the webservice.
+One Tampermonkey userscript reads embedded song data on Udio, Flow Music and Riffusion, and records and tags your own Suno songs while they play. A local Flask helper on port 5001 fetches available MP3 or M4A files and embeds tags, lyrics and artwork. Flow Music playlists download as ZIPs with numbered tracks and a report of any unavailable audio.
 
 See [udio-flask-webservice/README.md](udio-flask-webservice/README.md) for the API reference and requirements.
 

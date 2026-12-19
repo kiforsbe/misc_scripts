@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Suno recorder</title>
+<style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 1.5rem auto; padding: 0 1rem; }
+    li { margin: .4rem 0; overflow-wrap: anywhere; }
+    .error { color: #b00020; }
+</style>
+<h1>Suno recorder</h1>
+<p>Keep this window open while you record. Go back to Suno and click <b>Share sound</b>.</p>
+<ol id="songs"></ol>
+<script>
+    const SUNO = ['https://suno.com', 'https://www.suno.com'];
+    let queue = Promise.resolve();
+
+    async function save({ track, audio }) {
+        const body = new FormData();
+        body.append('track', JSON.stringify(track));
+        body.append('audio', audio, 'song.webm');
+        const response = await fetch('/api/recording', { method: 'POST', body });
+        const result = await response.json().catch(() => ({ error: 'The helper failed (HTTP ' + response.status + ').' }));
+        if (!response.ok) throw new Error(result.error);
+        return result.saved;
+    }
+
+    window.addEventListener('message', ({ origin, source, data }) => {
+        if (!SUNO.includes(origin) || !(data?.audio instanceof Blob)) return;
+        const row = document.createElement('li');
+        const status = document.createElement('span');
+        status.textContent = 'saving…';
+        row.append(data.track.title + ' — ', status);
+        document.getElementById('songs').append(row);
+        // One at a time: genre detection is slow and uses a lot of memory.
+        queue = queue.then(() => save(data)).then(path => {
+            status.textContent = 'saved as ' + path;
+            source.postMessage({ downloadExt: data.id, saved: path }, origin);
+        }, error => {
+            status.className = 'error';
+            status.textContent = 'failed: ' + error.message;
+            source.postMessage({ downloadExt: data.id, error: error.message }, origin);
+        });
+    });
+    window.opener?.postMessage({ downloadExt: 'ready' }, '*');
+</script>
+</html>

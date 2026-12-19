@@ -17,6 +17,9 @@ class AudioMetadata:
     canonical_url: Optional[str] = None
     cover_art: Optional[bytes] = None
     secondary_cover_art: Optional[bytes] = None
+    track_number: Optional[int] = None
+    track_total: Optional[int] = None
+    description: Optional[str] = None
 
 class AudioMetadataWriter(ABC):
     """Abstract base class for audio metadata writers"""
@@ -40,6 +43,8 @@ class MP3MetadataWriter(AudioMetadataWriter):
             audio.tag.artist = metadata.artist
         if metadata.album:
             audio.tag.album = metadata.album
+        if metadata.track_number:
+            audio.tag.track_num = (metadata.track_number, metadata.track_total)
         if metadata.genre:
             audio.tag.genre = metadata.genre
 
@@ -54,6 +59,8 @@ class MP3MetadataWriter(AudioMetadataWriter):
         if metadata.canonical_url:
             audio.tag.audio_file_url = metadata.canonical_url
             audio.tag.comments.set(metadata.canonical_url, description=u"SOURCE_URL")
+        if metadata.description:
+            audio.tag.comments.set(metadata.description, description="DESCRIPTION")
 
         # Set lyrics
         if metadata.lyrics:
@@ -96,6 +103,8 @@ class M4AMetadataWriter(AudioMetadataWriter):
             audio['\xa9ART'] = [metadata.artist]
         if metadata.album:
             audio['\xa9alb'] = [metadata.album]
+        if metadata.track_number:
+            audio['trkn'] = [(metadata.track_number, metadata.track_total or 0)]
         if metadata.genre:
             audio['\xa9gen'] = [metadata.genre]
 
@@ -106,6 +115,8 @@ class M4AMetadataWriter(AudioMetadataWriter):
         # Set lyrics
         if metadata.lyrics:
             audio['\xa9lyr'] = [metadata.lyrics]
+        if metadata.description:
+            audio['desc'] = [metadata.description]
 
         # Set canonical URL in both URL tag and comments
         if metadata.canonical_url:

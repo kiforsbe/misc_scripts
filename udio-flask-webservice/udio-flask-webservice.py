@@ -1,28 +1,31 @@
-import os
-import sys
-import uuid
-import logging
-import threading
-import time
 import json
+import logging
+import math
+import re
+import shutil
 import subprocess
-from pathlib import Path
-from flask import Flask, request, send_file, render_template_string, jsonify
-import requests
-import eyed3
-import magic
+import sys
+import tempfile
 from io import BytesIO
-from mutagen.mp4 import MP4, MP4Cover
+from pathlib import Path
+from urllib.parse import urlsplit
+from zipfile import ZipFile
+
+import magic
+import requests
+from flask import Flask, jsonify, render_template, render_template_string, request, send_file
+from mutagen import MutagenError
+from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4
 from PIL import Image
+
 try:
     from .audio_metadata import AudioMetadata, get_metadata_writer
 except ImportError:
     from audio_metadata import AudioMetadata, get_metadata_writer
 
-# Set up logging
 logging.basicConfig(level=logging.WARN, format='%(asctime)s - %(levelname)s - %(message)s')
-logging.getLogger('numba').setLevel(logging.WARNING)
-eyed3.log.setLevel("ERROR")
+logging.getLogger("eyed3").setLevel(logging.ERROR)
 
 # --- Import the music genre classifier ---
 try:
@@ -34,48 +37,14 @@ try:
 except ImportError as e:
     logging.warning(f"Could not import common.music_style_classifier: {e}. Genre auto-detection will be disabled.")
     MUSIC_CLASSIFIER_AVAILABLE = False
-    # Define a dummy function if import fails to avoid NameError later
-    def get_music_genre(file_path: str, track_index: int = None) -> str | None:
-        logging.warning("Music classifier not available, cannot auto-detect genre.")
-        return None
 
-# Use Flask's built-in server for development/testing
-app = Flask(__name__)
+app = Flask(__name__, template_folder=str(Path(__file__).with_name('templates')))
+# A playlist's JSON field can include hundreds of full lyrics.
+app.config['MAX_FORM_MEMORY_SIZE'] = 16 * 1024 * 1024
 
-# Temporary directory for storing files
-TEMP_DIR = ".temp"
-DELETE_DELAY = 300  # 5 minutes in seconds
-os.makedirs(TEMP_DIR, exist_ok=True)
 
-# Queue to store files for deletion
-delete_queue = []
-delete_lock = threading.Lock() # Add a lock for thread safety
+RECORDINGS = Path.home() / 'Music' / 'Suno'
 
-def delayed_delete():
-    while True:
-        current_time = time.time()
-
-        with delete_lock:
-            files_to_delete = [f for f in delete_queue if current_time - f['time'] > DELETE_DELAY]
-            
-            for file_info in files_to_delete:
-                try:
-                    os.remove(file_info['path'])
-                    logging.info(f"Deleted temporary file: {file_info['path']}")
-                    delete_queue.remove(file_info)
-                except FileNotFoundError:
-                    logging.warning(f"Temporary file already deleted: {file_info['path']}")
-                except Exception as e:
-                    logging.error(f"Error deleting file {file_info['path']}: {e}")
-        
-        time.sleep(60)  # Check every minute
-
-# Start the background deletion task
-delete_thread = threading.Thread(target=delayed_delete, daemon=True)
-delete_thread.start()
-
-def generate_uuid(url):
-    return uuid.uuid3(uuid.NAMESPACE_URL, url)
 
 @app.route('/', methods=['GET'])
 def home():
@@ -87,9 +56,10 @@ def home():
         </head>
         <body>
             <h1>Audio downloader with external metadata</h1>
+            <p><a href="/udio-download_ext-button.user.js">Install the Suno, Udio, Flow Music and Riffusion userscript</a></p>
             <form action="/api/download_ext" method="post">
                 <input type="text" name="audio_url" placeholder="Enter Audio URL (MP3 or M4A)" required /><br/>
-                <input type="text" name="image_url" placeholder="Enter Cover Image URL" required /><br/>
+                <input type="text" name="image_url" placeholder="Enter Cover Image URL" /><br/>
                 <input type="text" name="title" placeholder="Enter title" /><br/>
                 <input type="text" name="artist" placeholder="Enter artist" /><br/>
                 <input type="text" name="album" placeholder="Enter album" /><br/>
@@ -100,6 +70,34 @@ def home():
         </body>
         </html>
     ''')
+
+
+@app.get('/udio-download_ext-button.user.js')
+def userscript():
+    return send_file(Path(__file__).with_name('udio-download_ext-button.user.js'),
+                     mimetype='application/javascript', max_age=0)
+
+
+@app.get('/import')
+def import_song():
+    """Receive the song in a URL fragment and submit it locally as form data."""
+    return render_template_string('''
+        <!doctype html>
+        <meta charset="utf-8">
+        <title>Preparing song</title>
+        <form action="/api/download_ext" method="post">
+            <input type="hidden" name="interactive" value="1">
+            <input type="hidden" name="tracks">
+        </form>
+        <p>Preparing song… You can close this tab once the download starts.</p>
+        <script>
+            const form = document.forms[0];
+            form.elements.tracks.value = decodeURIComponent(location.hash.slice(1));
+            history.replaceState(null, '', location.pathname);
+            form.submit();
+        </script>
+    ''')
+
 
 def convert_to_jpeg(image_data: bytes) -> bytes:
     """Convert image data to JPEG format."""
@@ -204,201 +202,254 @@ def extract_video_frame_to_jpeg(video_url: str) -> bytes | None:
         logging.warning(f"Error extracting cover art from video URL: {error}")
         return None
 
+
+def safe_name(name):
+    """Keep downloads valid on Windows and prevent paths inside the ZIP."""
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '-', name or '').strip(' .')
+    text = text[:160].rstrip(' .') or 'Untitled'
+    if re.fullmatch(r'CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]', text.split('.')[0], re.I):
+        return '_' + text
+    return text
+
+
+def song_name(track):
+    return safe_name(' - '.join(filter(None, (track.get('artist'), track.get('title')))))
+
+
+def get_cover(track):
+    url = track.get('image_url')
+    if url:
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            if magic.from_buffer(response.content, mime=True).startswith('image/'):
+                return response.content
+        except (requests.RequestException, magic.MagicException) as error:
+            logging.warning("Cover unavailable: %s", error)
+    video = track.get('video_url')
+    if video and video.startswith(('https://', 'http://')):
+        return extract_video_frame_to_jpeg(video)
+    return None
+
+
+class AudioUnavailable(Exception):
+    """Report a track failure without disclosing its source URL."""
+
+    def __init__(self, message, status=422):
+        super().__init__(message)
+        self.status = status
+
+
+def download_audio(track, directory):
+    """Try this track's published files in order, and stop at the first audio file."""
+    urls = [track.get('audio_url'), track.get('mp3_url'), *track.get('alternate_audio_urls', [])]
+    sources = dict.fromkeys(url for url in urls if url and url.startswith(('https://', 'http://')))
+    if not sources:
+        raise AudioUnavailable('The page supplied no audio file for this song.', 400)
+
+    for url in sources:
+        try:
+            with requests.get(url, timeout=60, stream=True) as response:
+                response.raise_for_status()
+                # Reject error pages and unusable streams before fetching the rest.
+                chunks = response.iter_content(chunk_size=8192)
+                first = next(chunks, b'')
+                mime = magic.from_buffer(first, mime=True) if first else ''
+                if mime == 'audio/mpeg':
+                    extension, reader = '.mp3', MP3
+                elif mime in ('audio/mp4', 'audio/x-m4a', 'application/mp4'):
+                    extension, reader = '.m4a', MP4
+                else:
+                    failure = AudioUnavailable('The site returned data that is not a usable MP3 or M4A file.')
+                    continue
+                path = Path(directory) / ('track' + extension)
+                with path.open('wb') as output:
+                    output.write(first)
+                    for chunk in chunks:
+                        output.write(chunk)
+                # A truncated file can have a valid header but no audio stream.
+                # Parse the stream before choosing a source and running the classifier.
+                if reader(path).info.length <= 0:
+                    failure = AudioUnavailable('The audio stream has no duration.')
+                    continue
+                return path
+        except (MutagenError, magic.MagicException):
+            failure = AudioUnavailable('The site supplied a damaged or unreadable audio file.')
+        except requests.RequestException as error:
+            status = f' (HTTP {error.response.status_code})' if error.response is not None else ''
+            failure = AudioUnavailable(f'The site did not deliver the audio{status}.', 502)
+    raise failure
+
+
+def prepare_track(track, directory, number=None, total=None):
+    return tag_track(download_audio(track, directory), track, number, total)
+
+
+def tag_track(path, track, number=None, total=None):
+    genre = track.get('genre')
+    if MUSIC_CLASSIFIER_AVAILABLE:
+        try:
+            genre = get_music_genre(str(path)) or genre
+        except Exception as error:
+            logging.warning("Genre classification failed: %s", error)
+
+    year = str(track.get('year') or '')
+    cover, original = build_cover_art_variants(get_cover(track))
+    metadata = AudioMetadata(
+        title=track.get('title'), artist=track.get('artist'), album=track.get('album'),
+        year=int(year) if re.fullmatch(r'\d{4}', year) else None,
+        genre=genre, lyrics=track.get('lyrics'), description=track.get('description'),
+        canonical_url=track.get('canonical'), cover_art=cover, secondary_cover_art=original,
+        track_number=number, track_total=total
+    )
+    try:
+        get_metadata_writer(str(path)).write_metadata(str(path), metadata)
+    except Exception as error:
+        logging.exception("Could not write audio tags")
+        raise AudioUnavailable('The audio could not be tagged.', 500) from error
+    return path
+
+
+def attachment(stream, filename, mime):
+    stream.seek(0)
+    response = send_file(stream, as_attachment=True, download_name=filename, mimetype=mime,
+                         conditional=False, etag=False, max_age=0)
+    response.headers['Cache-Control'] = 'no-store, private'
+    return response
+
+
+def make_bundle(tracks, name, directory):
+    """Preserve the source track numbers even if individual songs are unavailable."""
+    output = tempfile.TemporaryFile()
+    skipped = []
+    width = max(2, len(str(len(tracks))))
+    try:
+        with ZipFile(output, 'w') as archive:
+            for number, track in enumerate(tracks, 1):
+                base = f'{number:0{width}} - {song_name(track)}'
+                try:
+                    path = prepare_track(track, directory, number, len(tracks))
+                except AudioUnavailable as error:
+                    skipped.append(f'{base} — {error}')
+                    continue
+                archive.write(path, base + path.suffix)
+                path.unlink()
+
+            if len(skipped) == len(tracks):
+                raise AudioUnavailable(f'No audio could be downloaded for any of the {len(tracks)} tracks. '
+                                       f'First failure: {skipped[0]}')
+            if skipped:
+                archive.writestr('Skipped tracks.txt', '\n'.join(skipped) + '\n')
+        return attachment(output, safe_name(name) + '.zip', 'application/zip')
+    except Exception:
+        output.close()
+        raise
+
+
 @app.route('/api/download_ext', methods=['POST', 'GET'])
 def download_ext():
     if request.is_json:
         data = request.json
-    elif request.method == 'POST':
-        data = request.form
     else:
-        data = request.args
-
-    audio_url = data.get('audio_url', data.get('mp3_url'))  # Support both new and old parameter
-    image_url = data.get('image_url')
-    video_url = data.get('video_url')
-
-    if not audio_url:
-        logging.warning("Missing audio_url in request.")
-        return jsonify({"error": "The 'audio_url' parameter is required"}), 400
-
-    # Determine audio_mime_type from URL
-    is_m4a = audio_url.lower().endswith('.m4a')
-    extension = '.m4a' if is_m4a else '.mp3'
-    audio_mime_type = 'audio/mp4' if is_m4a else 'audio/mpeg'
-
-    temp_audio_path = None
-    try:
-        # Set up MIME type detection
-        mime_detector = magic.Magic(mime=True)
-
-        # --- Download audio file ---
-        logging.info(f"Downloading audio from: {audio_url}")
-        audio_response = requests.get(audio_url, timeout=60)
-        audio_response.raise_for_status()
-        audio_bytes_io = BytesIO(audio_response.content)
-        logging.info("Audio downloaded successfully.")
-
-        # --- Detect audio mime-type ---
-        audio_mime_type = mime_detector.from_buffer(audio_bytes_io.getvalue())
-        logging.info(f"Detected audio MIME type: {audio_mime_type}")
-        if audio_mime_type not in ['audio/mpeg', 'audio/mp4']:
-            logging.warning(f"Downloaded file from audio_url might not be an audio file (MIME: {audio_mime_type}). Proceeding anyway.")
-            # You could choose to return an error here if strict audio type is required
-
-        img_data = None
-        if image_url:
-            try:
-                # --- Download image file ---
-                logging.info(f"Downloading cover image from: {image_url}")
-                img_response = requests.get(image_url, timeout=30)
-                img_response.raise_for_status()
-                img_data = img_response.content
-                logging.info("Cover image downloaded successfully.")
-
-                # --- Detect image mime-type ---
-                img_mime_type = mime_detector.from_buffer(img_data)
-                logging.info(f"Detected image MIME type: {img_mime_type}")
-                if not img_mime_type.startswith('image/'):
-                    logging.warning(f"Downloaded file from image_url might not be an image (MIME: {img_mime_type}). Proceeding without cover art.")
-                    img_data = None
-
-                # Convert image to JPEG if it's not already JPEG
-                if img_data and img_mime_type.lower() not in ['image/jpeg', 'image/jpg']:
-                    logging.info(f"Converting {img_mime_type} image to JPEG")
-                    img_data = convert_to_jpeg(img_data)
-                    img_mime_type = mime_detector.from_buffer(img_data)
-                    logging.info(f"Image converted and new mime type detected: {img_mime_type}")
-                    if img_mime_type.lower() not in ['image/jpeg', 'image/jpg']:
-                        logging.warning(f"Conversion may have failed, got {img_mime_type} instead of JPEG")
-            except requests.exceptions.RequestException as image_error:
-                logging.warning(f"Error downloading cover image, proceeding without cover art: {image_error}")
-                img_data = None
-
-        if img_data is None and video_url:
-            logging.info(f"Attempting to extract cover art from video URL: {video_url}")
-            img_data = extract_video_frame_to_jpeg(video_url)
-
-        # --- Create a temporary file for the audio ---
-        temp_filename = f"temp_{generate_uuid(audio_url)}_{uuid.uuid4().hex[:8]}{extension}"
-        temp_audio_path = os.path.join(TEMP_DIR, temp_filename)
-        logging.info(f"Saving audio temporarily to: {temp_audio_path}")
-        with open(temp_audio_path, 'wb') as f:
-            f.write(audio_bytes_io.getvalue())
-
-        # Get genre from classifier if available
-        classified_genre = None
-        if MUSIC_CLASSIFIER_AVAILABLE:
-            logging.info("Attempting automatic genre classification...")
-            try:
-                classified_genre = get_music_genre(temp_audio_path)
-                if classified_genre:
-                    logging.info(f"Successfully classified genre: {classified_genre}")
-                else:
-                    logging.warning("Music classifier did not return a genre.")
-            except Exception as classifier_err:
-                logging.error(f"Error during music classification: {classifier_err}", exc_info=True)
-
-        # Create metadata object with all available data
+        data = (request.form if request.method == 'POST' else request.args).to_dict()
+    if not isinstance(data, dict):
+        return jsonify(error='Expected a song or collection.'), 400
+    collection = data.get('collection')
+    tracks = data.get('tracks', [data])
+    if isinstance(tracks, str):
         try:
-            year_value = int(data.get('year')) if data.get('year') else None
+            tracks = json.loads(tracks)
         except ValueError:
-            logging.warning(f"Invalid year value: {data.get('year')}")
-            year_value = None
+            return jsonify(error='Invalid track list.'), 400
+    if (not isinstance(tracks, list) or not tracks
+            or not all(isinstance(t, dict) for t in tracks)
+            or (len(tracks) > 1 and not collection)
+            or (collection is not None and not isinstance(collection, str))):
+        return jsonify(error='Expected one song or a named collection.'), 400
+    for track in tracks:
+        extra = track.get('alternate_audio_urls', [])
+        if (not isinstance(extra, list) or not all(isinstance(u, str) for u in extra)
+                or not all(isinstance(track.get(k) or '', str) for k in ('audio_url', 'mp3_url'))):
+            return jsonify(error='Invalid audio URLs.'), 400
 
-        primary_cover_art, secondary_cover_art = build_cover_art_variants(img_data)
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            if collection:
+                return make_bundle(tracks, collection, directory)
+            path = prepare_track(tracks[0], directory)
+            mime = 'audio/mp4' if path.suffix == '.m4a' else 'audio/mpeg'
+            return attachment(BytesIO(path.read_bytes()), song_name(tracks[0]) + path.suffix, mime)
+    except AudioUnavailable as error:
+        if data.get('interactive') == '1':
+            return render_template('download_error.html', title=collection or song_name(tracks[0]),
+                                   message=str(error)), error.status, {'Cache-Control': 'no-store'}
+        return jsonify(error=str(error)), error.status
 
-        metadata = AudioMetadata(
-            title=data.get('title'),
-            artist=data.get('artist'),
-            album=data.get('album'),
-            genre=classified_genre or data.get('genre'),
-            year=year_value,
-            lyrics=data.get('lyrics'),
-            canonical_url=data.get('canonical'),
-            cover_art=primary_cover_art,
-            secondary_cover_art=secondary_cover_art
-        )
 
-        # Get appropriate writer and apply metadata
+def is_number(value, low, high=math.inf):
+    return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
+
+
+def new_file(track, number):
+    """Keep every take, because Suno often gives two songs the same title."""
+    folder = RECORDINGS / safe_name(track.get('album') or 'Suno')
+    folder.mkdir(parents=True, exist_ok=True)
+    base = (f'{number:02} - ' if number else '') + song_name(track)
+    path, copy = folder / (base + '.mp3'), 2
+    while path.exists():
+        path, copy = folder / f'{base} ({copy}).mp3', copy + 1
+    return path
+
+
+@app.get('/suno')
+def suno_window():
+    """Receive recordings from a Suno page. Ad blockers stop it from calling this helper itself."""
+    return render_template('suno.html')
+
+
+@app.post('/api/recording')
+def save_recording():
+    """Trim, level and tag a song that the userscript recorded on a Suno page."""
+    origin = request.headers.get('Origin', '')
+    if origin != request.host_url.rstrip('/') or urlsplit(origin).hostname not in ('localhost', '127.0.0.1'):
+        return {'error': 'Only the helper window can save recordings.'}, 403
+    try:
+        track = json.loads(request.form['track'])
+        audio = request.files['audio']
+        number = track.get('track_number')
+        valid = (isinstance(track.get('title'), str) and track['title']
+                 and is_number(track.get('lead'), 0) and is_number(track.get('duration'), 0.1, 3600)
+                 and is_number(track.get('volume'), 0.001, 1)
+                 and (number is None or (type(number) is int and number > 0)))
+    except (KeyError, ValueError, AttributeError):
+        valid = False
+    if not valid:
+        return {'error': 'Invalid recording details.'}, 400
+
+    with tempfile.TemporaryDirectory() as directory:
+        source, output = Path(directory, 'source.webm'), Path(directory, 'song.mp3')
+        audio.save(source)
+        # The lead can hold the end of the previous song. What follows it is exact
+        # silence until this song starts, so removing that gives a clean first note.
+        filters = (f"atrim=start={track['lead']:.3f},silenceremove=start_periods=1:start_threshold=-90dB,"
+                   f"asetpts=PTS-STARTPTS,atrim=duration={track['duration'] + 0.1:.3f},volume={1 / track['volume']:.4f}")
         try:
-            writer = get_metadata_writer(temp_audio_path)
-            writer.write_metadata(temp_audio_path, metadata)
-            logging.info("Audio metadata written successfully")
-        except Exception as e:
-            logging.error(f"Error writing metadata: {e}", exc_info=True)
-            if os.path.exists(temp_audio_path):
-                os.remove(temp_audio_path)
-            return jsonify({"error": "Failed to write audio metadata"}), 500
+            subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(source), '-af', filters,
+                            '-c:a', 'libmp3lame', '-q:a', '0', str(output)], capture_output=True, check=True)
+            if MP3(output).info.length < track['duration'] - 2:
+                return {'error': 'The recording is shorter than the song.'}, 422
+            tag_track(output, track, number)
+        except FileNotFoundError:
+            return {'error': 'FFmpeg is not installed.'}, 500
+        except (subprocess.CalledProcessError, MutagenError):
+            logging.exception('Could not convert a recording')
+            return {'error': 'The recording could not be converted.'}, 422
+        except AudioUnavailable as error:
+            return {'error': str(error)}, error.status
+        path = new_file(track, number)
+        shutil.move(output, path)
+    return {'saved': str(path)}, 200
 
-        # --- Construct the final filename ---
-        # Sanitize title and artist for use in filename
-        def sanitize_filename(name):
-            # Remove characters invalid for filenames in most OS
-            # Keep it simple: replace common problematic chars
-            if not name: return ""
-            name = name.replace('/', '-').replace('\\', '-').replace(':', '-').replace('*', '-').replace('?', '').replace('"', "'").replace('<', '').replace('>', '').replace('|', '')
-            return name.strip()
-
-        # Use metadata for filename construction
-        safe_artist = sanitize_filename(metadata.artist) if metadata.artist else ''
-        safe_title = sanitize_filename(metadata.title) if metadata.title else ''
-
-        if safe_artist and safe_title:
-            filename = f"{safe_artist} - {safe_title}{extension}"
-        elif safe_title:
-            filename = f"{safe_title}{extension}"
-        elif safe_artist:
-            filename = f"{safe_artist} - Unknown Title{extension}"
-        else:
-            # Fallback to a generic name if no artist/title
-            filename = f"processed_{generate_uuid(audio_url)}{extension}"
-        logging.info(f"Generated download filename: {filename}")
-
-        # --- Queue the file for deletion ---
-        with delete_lock:
-            delete_queue.append({'path': temp_audio_path, 'time': time.time()})
-        logging.info(f"Scheduled temporary file for deletion: {temp_audio_path}")
-
-        # --- Send the modified file back to the user ---
-        logging.info("Sending modified audio file to client...")
-        response = send_file(
-            temp_audio_path,
-            as_attachment=True,
-            download_name=filename,
-            mimetype=audio_mime_type,
-            conditional=False,
-            etag=False,
-            max_age=0
-            )
-
-        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0, private'
-        response.headers['Pragma'] = 'no-cache'
-        response.headers['Expires'] = '0'
-        return response
-
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Network error downloading files: {e}", exc_info=True)
-        # Don't expose raw URLs in error messages to the client
-        return jsonify({"error": f"Error downloading external resources. Please check the URLs."}), 502 # Bad Gateway might be appropriate
-    except eyed3.Error as e:
-        logging.error(f"eyed3 metadata processing error: {e}", exc_info=True)
-        return jsonify({"error": f"Error processing MP3 metadata: {str(e)}"}), 500
-    except magic.MagicException as e:
-        logging.error(f"Error detecting image type: {e}", exc_info=True)
-        return jsonify({"error": "Could not determine the type of the provided image file."}), 400
-    except Exception as e:
-        # Catch-all for unexpected errors
-        logging.error(f"An unexpected error occurred: {e}", exc_info=True) # Log traceback for debugging
-        return jsonify({"error": "An internal server error occurred."}), 500
-    finally:
-        # Ensure cleanup happens even if send_file fails (though it shouldn't block)
-        # The delayed deletion handles the primary cleanup. This 'finally' is less critical now.
-        # If temp_mp3_path was created but not queued (e.g., error before queueing),
-        # it might leak. Consider adding cleanup here ONLY IF it wasn't queued.
-        pass
 
 if __name__ == '__main__':
-    # Use a production-ready server like Gunicorn or Waitress instead of app.run(debug=True)
-    # For development:
-    # Bind to 0.0.0.0 to make it accessible on the network if needed
-    app.run(host='0.0.0.0', port=5000, debug=True) # Set debug=False for production
+    app.run(host='127.0.0.1', port=5001)

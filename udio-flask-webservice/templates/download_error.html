@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Download failed · {{ title }}</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; color: #eef2fb; background: #101117; margin: 0 }
+    main { max-width: 39rem; margin: 12vh auto; padding: 0 1.4rem; overflow-wrap: anywhere }
+    h1 { margin: .4rem 0 1rem; font-size: clamp(1.7rem, 5vw, 2.4rem); line-height: 1.2 }
+    strong { color: #ffb79e }
+    p { color: #c4c9d8 }
+  </style>
+</head>
+<body>
+  <main>
+    <strong>Audio download failed</strong>
+    <h1>{{ title }}</h1>
+    <p role="alert">{{ message }}</p>
+  </main>
+</body>
+</html>
