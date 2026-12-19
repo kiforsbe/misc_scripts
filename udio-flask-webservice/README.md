@@ -30,11 +30,12 @@ FFmpeg and FFprobe are used for video cover fallback. Genre detection for remote
 
 Suno's page data holds no readable audio file: its links are placeholders or scrambled streams, which this tool does not decode. Instead, the script records the sound of the tab while your songs play, using Chrome's own tab sharing. It only records songs that you made.
 
-1. Click **Record**, **Record album** or **Record playlist**. A small helper window opens. Allow popups for Suno if Chrome blocks it, and keep the window open.
-2. The button changes to **Share sound**. Click it, then share the tab with **Also share tab audio** turned on.
-3. When the button shows **Press play**, start the first song and let the rest play. Recording stops after the last one.
+1. Click **Record**, **Record album** or **Record playlist**. A panel opens in the corner of the page and guides you through the steps. A small helper window opens too. Allow popups for Suno if Chrome blocks it, and keep the window open.
+2. Click **Share sound** in the panel or on the page, then share the tab with **Also share tab audio** turned on.
+3. Play your songs in any order, or let Suno play the next one. A song that is already playing starts again from the top, so that all of it is recorded.
+Recording stops after the last one.
 
-A panel in the corner of the page shows what is happening: the current song and position, the sound level, each song's state, the number of songs saved, the time left and the folder. If a song won't be saved, it says why.
+While recording, the panel shows what is happening: the current song and position, the sound level, each song's state, the number of songs saved, the time left and the folder. If a song won't be saved, it says why and offers to restart it. **Stop recording** ends the session and discards the song that is playing.
 
 Songs are saved as MP3 in `Music/Suno/<album>` in your home folder, with track number, album, year, genre, description, lyrics and artwork. An existing file is never replaced; a second take gets a number.
 

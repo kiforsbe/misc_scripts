@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Add Download Button to Udio and Flow Music Song Pages
 // @namespace    http://tampermonkey.net/
-// @version      0.16.0
+// @version      0.17.0
 // @description  Download and tag Udio, Riffusion and Flow Music songs and Flow Music playlists, and record and tag your own Suno songs while they play.
 // @match        https://suno.com/*
 // @match        https://www.suno.com/*
@@ -201,6 +201,10 @@
             take = { recorder: start(), at: now(), end: 0 };
         };
         const started = () => take?.lead !== undefined;
+        const sounds = () => {
+            take.lead = Math.max(0, (now() - take.at) / 1000 - audio.currentTime);
+            take.volume = audio.volume;
+        };
         const hold = () => {
             if (!started()) return;
             take.end = Math.max(take.end, audio.currentTime);
@@ -217,11 +221,12 @@
                     if (take.id) tell('recording', take.id);
                     return;
                 }
-                take.lead = Math.max(0, (now() - take.at) / 1000 - audio.currentTime);
-                take.volume = audio.volume;
+                sounds();
             },
             // The play bar can lag behind the audio, so read the song a little later.
             timeupdate() {
+                // A rewind can resume without a playing event.
+                if (take && !started() && !audio.seeking && audio.currentTime > 0.05) sounds();
                 if (!started() || audio.currentTime <= 1) return;
                 take.end = Math.max(take.end, audio.currentTime);
                 const id = songId();
@@ -236,7 +241,11 @@
             },
             pause: hold,
             waiting: hold,
-            seeking: () => started() && (audio.currentTime < 0.05 ? begin() : drop('you moved to another position')),
+            seeking() {
+                if (audio.currentTime >= 0.05) return started() && drop('you moved to another position');
+                if (audio.paused) cancel();
+                else begin();
+            },
             // The level is part of the recording, so it has to stay the same.
             volumechange: () => started() && (audio.muted || audio.volume !== take.volume) && drop('the player volume changed'),
             emptied: () => drop('it was skipped'),
@@ -263,7 +272,7 @@
     }
 
     // Everything the panel says, from the state of each song and the latest news.
-    function recorderStatus({ rows, news, at, length, quiet }) {
+    function recorderStatus({ rows, step, news, error, at, length, quiet, restart }) {
         const all = [...rows.values()];
         const count = state => all.filter(row => row.state === state).length;
         const saved = count('saved'), failed = count('failed');
@@ -274,28 +283,37 @@
         let left = all.filter(r => r.state !== 'saved' && r.state !== 'saving').reduce((sum, r) => sum + (r.length || 0), 0);
         if (live) left -= at || 0;
 
-        let headline = 'Ready. Press play on the first song.';
+        let headline = 'Step 3 of 3: Play your songs, in any order. Each one is saved when it ends.';
+        let action = '';
         let warn = false;
-        if (saved === all.length) headline = all.length === 1 ? 'The song is saved.' : `All ${saved} songs are saved.`;
-        else if (kind === 'recording') {
-            warn = quiet;
+        if (error) [headline, action, warn] = [error, 'Try again', true];
+        else if (all.length && saved === all.length) headline = saved === 1 ? 'The song is saved.' : `All ${saved} songs are saved.`;
+        else if (step === 1) headline = 'Step 1 of 3: Opening the helper window. Keep it open while you record.';
+        else if (step === 2) {
+            headline = 'Step 2 of 3: Click “Share sound”. In Chrome’s prompt, turn on “Also share tab audio” and choose Share.';
+            action = 'Share sound';
+        } else if (kind === 'recording') {
+            warn = Boolean(quiet);
             headline = quiet ? `No sound is coming from ${name}. Check that you shared the tab with its audio.` : 'Recording ' + name;
-        } else if (kind === 'paused') headline = `Paused ${name}`;
-        else if (kind === 'saving') headline = `Saving ${name}. Waiting for the next song.`;
-        else if (kind === 'ignored') {
+        } else if (kind === 'paused') headline = `Paused ${name}. Press play in Suno to continue.`;
+        else if (kind === 'saving') {
+            warn = row?.state === 'failed';
+            headline = warn ? `${name} could not be saved: ${row.note}`
+                : row?.state === 'saved' ? `${name} is saved. Waiting for the next song.`
+                : `Saving ${name}. Waiting for the next song.`;
+        } else if (kind === 'ignored') {
             headline = row ? `${name} is already saved. Waiting for the next song.`
                 : 'Not recording: this is not one of the songs on the list.';
-        } else if (kind === 'dropped') {
+        } else if (kind === 'dropped' || kind === 'late') {
             warn = true;
-            headline = `${name} will not be saved because ${reason}. Play it again from the start.`;
-        } else if (kind === 'late') {
-            warn = true;
-            headline = 'Not recording yet. Play the song from the start.';
+            headline = kind === 'late' ? `${name} is not being recorded. It has to play from the start.`
+                : `${name} will not be saved because ${reason}. Play it again from the start.`;
+            if (restart) action = 'Restart this song';
         }
         return {
-            headline, warn, done: all.length ? saved / all.length : 0,
+            headline, action, warn, done: all.length ? saved / all.length : 0,
             clock: live ? `${clock(at)} / ${clock(length)}` : '',
-            progress: `${saved} of ${all.length} saved` + (failed ? `, ${failed} failed` : '') +
+            progress: !all.length ? 'Loading the songs…' : `${saved} of ${all.length} saved` + (failed ? `, ${failed} failed` : '') +
                 (saved < all.length ? ` · about ${Math.max(1, Math.ceil(left / 60))} min of music left` : '')
         };
     }
@@ -466,7 +484,7 @@
         return udioSong(doc, pageRecords(doc.scripts), current.canonical);
     }
 
-    const suno = { stop: null, message: '', helper: null, ready: false, replies: new Map() };
+    const suno = { session: null, stop: null, message: '', helper: null, ready: false, replies: new Map() };
 
     function sunoLabel(kind) {
         return suno.message || (kind === 'song' ? 'Record' : 'Record ' + kind);
@@ -504,14 +522,22 @@
     // Ad blockers stop web pages from calling a local program, so a small window
     // that belongs to the helper receives the recordings instead.
     function connectSuno() {
+        const { session } = suno;
+        const fail = error => {
+            Object.assign(session, { error });
+            showSuno('Try again');
+            session.update();
+        };
+        Object.assign(session, { step: 1, error: '' });
         suno.ready = false;
         suno.helper = window.open(HELPER + '/suno', 'download-ext-suno', 'popup,width=560,height=480');
-        showSuno('Connecting…');
+        if (!suno.helper) return fail('Chrome blocked the helper window. Allow popups for Suno.');
+        showSuno('Opening helper…');
+        session.update();
         setTimeout(() => {
-            if (suno.ready) return;
-            showSuno('');
-            window.alert('The helper window did not answer. Allow popups for Suno, and start the helper ' +
-                'with "python -m udio-flask-webservice" (restart it after an update).');
+            if (suno.ready || suno.session !== session) return;
+            fail('The helper window did not answer. Start the helper with "python -m udio-flask-webservice", ' +
+                'or restart it after an update.');
         }, 8000);
     }
 
@@ -519,7 +545,10 @@
         if (origin !== HELPER || !suno.helper || source !== suno.helper) return;
         if (data?.downloadExt === 'ready') {
             suno.ready = true;
-            if (!suno.stop) showSuno('Share sound');
+            if (!suno.session || suno.stop) return;
+            Object.assign(suno.session, { step: 2, error: '' });
+            showSuno('Share sound');
+            suno.session.update();
             return;
         }
         suno.replies.get(data?.downloadExt)?.(data);
@@ -544,10 +573,14 @@
         h2 { flex: 1; margin: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         button { font: inherit; color: inherit; background: #3f3f46; border: 0; border-radius: 6px; padding: 3px 10px; cursor: pointer; }
         button:hover { background: #52525b; }
+        .action { display: block; width: 100%; margin: 10px 0 4px; padding: 8px; background: #f4f4f5; color: #18181b; font-weight: 600; }
+        .action:hover { background: #d4d4d8; }
+        [hidden] { display: none !important; }
         button:focus-visible { outline: 2px solid #f4f4f5; outline-offset: 2px; }
         p { margin: 10px 0 4px; overflow-wrap: anywhere; }
         .warn { color: #fbbf24; }
         .line { display: flex; gap: 10px; align-items: center; min-height: 20px; font-variant-numeric: tabular-nums; color: #d4d4d8; }
+        .line span:empty { display: none; }
         .bar { height: 6px; border-radius: 3px; background: #3f3f46; overflow: hidden; }
         .bar i { display: block; height: 100%; width: 0; background: #4ade80; }
         .level { flex: 1; }
@@ -565,7 +598,7 @@
         saved: 'Saved', failed: 'Failed', dropped: 'Play again'
     };
 
-    function sunoPanel(title, session, onStop) {
+    function sunoPanel(title, session, { close, act }) {
         document.querySelector('[data-download-ext-panel]')?.remove();
         const host = document.createElement('div');
         host.dataset.downloadExtPanel = 'true';
@@ -583,9 +616,15 @@
         add(header, 'h2', '', title).title = title;
         const button = add(header, 'button', '', 'Stop');
         button.type = 'button';
-        button.addEventListener('click', () => session.over ? host.remove() : onStop());
+        button.addEventListener('click', () => {
+            if (session.over || session.step < 3) host.remove();
+            if (!session.over) close();
+        });
         const headline = add(box, 'p');
         headline.setAttribute('role', 'status');
+        const action = add(box, 'button', 'action');
+        action.type = 'button';
+        action.addEventListener('click', act);
         const line = add(box, 'div', 'line');
         const time = add(line, 'span');
         add(line, 'span', '', 'Sound');
@@ -595,10 +634,6 @@
         const done = add(add(box, 'div', 'bar'), 'i');
         const list = add(box, 'ol');
         const items = new Map();
-        for (const [id, row] of session.rows) {
-            const item = add(list, 'li');
-            items.set(id, { item, name: add(item, 'span', '', row.title), state: add(item, 'b') });
-        }
         const folder = add(box, 'small');
         document.body.appendChild(host);
 
@@ -612,15 +647,20 @@
             set(headline, stopped ? 'Recording stopped.' : status.headline);
             headline.classList.toggle('warn', status.warn && !session.over);
             set(time, session.over ? '' : status.clock);
-            line.hidden = session.over;
-            line.style.display = session.over ? 'none' : '';
+            line.hidden = session.over || session.step < 3;
+            action.hidden = session.over || !status.action;
+            set(action, status.action);
             level.style.width = Math.round(Math.min(1, session.level) * 100) + '%';
             set(progress, session.over ? status.progress.split(' · ')[0] : status.progress);
             done.style.width = status.done * 100 + '%';
-            set(button, session.over ? 'Close' : 'Stop');
+            set(button, session.over ? 'Close' : session.step < 3 ? 'Cancel' : 'Stop recording');
             set(folder, session.folder ? 'Folder: ' + session.folder : '');
-            for (const [id, { item, name, state }] of items) {
-                const row = session.rows.get(id);
+            for (const [id, row] of session.rows) {
+                if (!items.has(id)) {
+                    const added = add(list, 'li');
+                    items.set(id, { item: added, name: add(added, 'span'), state: add(added, 'b') });
+                }
+                const { item, name, state } = items.get(id);
                 if (item.dataset.state !== row.state) {
                     item.dataset.state = row.state;
                     if (row.state === 'recording') item.scrollIntoView({ block: 'nearest' });
@@ -647,7 +687,31 @@
         };
     }
 
-    async function startSuno(current) {
+    // The panel opens on the first click, so it can explain each step.
+    function openSuno(current) {
+        const session = {
+            rows: new Map(), step: 1, news: null, error: '', at: 0, length: 0, level: 0,
+            quiet: false, restart: false, over: false, folder: ''
+        };
+        session.update = sunoPanel(document.querySelector('main h1')?.textContent || 'Suno', session, {
+            close() {
+                if (suno.stop) return suno.stop();
+                session.over = true;
+                suno.session = null;
+                showSuno('');
+            },
+            act: () => session.restart ? session.replay() : toggleSuno(current)
+        });
+        session.songs = sunoSongs(current, sunoPage).then(songs => {
+            for (const [id, { title, length }] of songs) session.rows.set(id, { title, length, state: 'waiting' });
+            session.update();
+            return songs;
+        });
+        session.songs.catch(() => { /* Reported once the sound is shared. */ });
+        suno.session = session;
+    }
+
+    async function startSuno(session) {
         // Ask first: Chrome only shows this prompt directly after a click.
         const stream = await navigator.mediaDevices.getDisplayMedia({
             video: true, preferCurrentTab: true,
@@ -656,17 +720,15 @@
         const [sound] = stream.getAudioTracks();
         const end = () => stream.getTracks().forEach(track => track.stop());
         try {
-            if (!sound) throw new Error('Chrome did not share the sound. Turn on "Also share tab audio" in its prompt.');
+            if (!sound) throw new Error('Chrome did not share the sound. Turn on “Also share tab audio” in its prompt.');
             const audio = document.querySelector('#active-audio-play');
             if (!audio) throw new Error('Could not find the Suno player.');
-            const songs = await sunoSongs(current, sunoPage);
+            const songs = await session.songs;
             if (!songs.size) throw new Error('None of the songs on this page are yours.');
+            if (session.over) return end();
 
-            const rows = new Map([...songs].map(([id, song]) => [id, { title: song.title, length: song.length, state: 'waiting' }]));
-            const session = { rows, news: null, at: 0, length: 0, level: 0, quiet: false, over: false, folder: '' };
-            const title = current.kind === 'album' ? [...songs.values()][0].album
-                : document.querySelector('main h1')?.textContent || [...songs.values()][0].title;
-            const update = sunoPanel(title, session, () => suno.stop?.());
+            const { rows, update } = session;
+            const songId = () => document.querySelector('a[aria-label^="Playbar: Title"]')?.pathname.split('/').pop();
             const meter = levelMeter(sound);
             let heard = performance.now();
             const tick = () => {
@@ -676,17 +738,13 @@
                 // A quiet passage is normal, ten seconds without any sound is not.
                 if (session.level > 0.0001 || session.news?.[0] !== 'recording') heard = performance.now();
                 session.quiet = performance.now() - heard > 10000;
+                session.restart = ['late', 'dropped'].includes(session.news?.[0]) && songs.has(songId());
                 update();
             };
             const timer = setInterval(tick, 250);
-            const report = () => {
-                const all = [...rows.values()];
-                if (suno.stop) showSuno(`Recorded ${all.filter(row => row.state === 'saved').length} of ${all.length}`);
-                update();
-            };
             const stopTakes = recordSongs(audio, {
                 start: () => openRecorder(new MediaStream([sound])),
-                songId: () => document.querySelector('a[aria-label^="Playbar: Title"]')?.pathname.split('/').pop(),
+                songId,
                 wanted: id => songs.has(id),
                 tell(...news) {
                     session.news = news;
@@ -712,12 +770,12 @@
                         songs.set(id, song);
                         Object.assign(row, { state: 'failed', note: error.message });
                     }
-                    report();
+                    update();
                     if ([...rows.values()].every(r => r.state === 'saved')) suno.stop?.();
                 }
             });
             suno.stop = () => {
-                suno.stop = null;
+                suno.stop = suno.session = null;
                 stopTakes();
                 clearInterval(timer);
                 meter.close();
@@ -729,10 +787,17 @@
                 showSuno('');
                 update();
             };
-            update();
             sound.addEventListener('ended', () => suno.stop?.());
-            showSuno('Press play');
-            if (!audio.paused) audio.currentTime = 0;
+            session.replay = () => {
+                session.restart = false;
+                audio.currentTime = 0;
+                audio.play();
+            };
+            Object.assign(session, { step: 3, error: '' });
+            showSuno('Stop recording');
+            update();
+            // Take a song that is already on from the top, so all of it is recorded.
+            if (audio.currentTime > 0) audio.currentTime = 0;
         } catch (error) {
             end();
             throw error;
@@ -740,15 +805,19 @@
     }
 
     async function toggleSuno(current) {
-        if (suno.stop) {
-            return suno.stop();
-        }
-        if (!suno.ready || suno.helper.closed) return connectSuno();
+        if (suno.stop) return suno.stop();
+        if (!suno.session) openSuno(current);
+        const { session } = suno;
+        if (!suno.ready || suno.helper?.closed !== false) return connectSuno();
+        Object.assign(session, { step: 2, error: '' });
+        showSuno('Share sound');
+        session.update();
         try {
-            await startSuno(current);
+            await startSuno(session);
         } catch (error) {
-            showSuno('Share sound');
-            if (error.name !== 'NotAllowedError') window.alert(error.message);
+            // Closing Chrome's prompt is not an error. The panel still shows the step.
+            if (error.name !== 'NotAllowedError') session.error = error.message;
+            session.update();
         }
     }
 

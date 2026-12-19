@@ -205,7 +205,7 @@ test('the status sums up progress, time left and the current song', () => {
         ['c', { title: 'Three', length: 100, state: 'waiting' }],
         ['d', { title: 'Four', length: 90, state: 'failed', note: 'No disk' }]
     ]);
-    const base = { rows, at: 80, length: 200, quiet: false };
+    const base = { rows, step: 3, at: 80, length: 200, quiet: false };
     const live = recorderStatus({ ...base, news: ['recording', 'b'] });
     assert.equal(live.headline, 'Recording “Two”');
     assert.equal(live.progress, '1 of 4 saved, 1 failed · about 6 min of music left');
@@ -219,10 +219,14 @@ test('the status sums up progress, time left and the current song', () => {
     assert.ok(dropped.warn);
     assert.equal(dropped.headline, '“Two” will not be saved because it was skipped. Play it again from the start.');
 
-    assert.equal(recorderStatus({ ...base, news: null }).headline, 'Ready. Press play on the first song.');
+    assert.match(recorderStatus({ ...base, news: null }).headline, /Play your songs, in any order/);
     assert.match(recorderStatus({ ...base, news: ['ignored', 'a'] }).headline, /“One” is already saved/);
     assert.match(recorderStatus({ ...base, news: ['ignored', 'x'] }).headline, /not one of the songs/);
     assert.match(recorderStatus({ ...base, news: ['late', 'c'] }).headline, /from the start/);
+
+    rows.get('b').state = 'saved';
+    assert.equal(recorderStatus({ ...base, news: ['saving', 'b'] }).headline, '“Two” is saved. Waiting for the next song.');
+    assert.equal(recorderStatus({ ...base, news: ['saving', 'd'] }).headline, '“Four” could not be saved: No disk');
 
     for (const row of rows.values()) row.state = 'saved';
     const all = recorderStatus({ ...base, news: ['saving', 'd'] });
@@ -253,6 +257,60 @@ test('the reason for a dropped song stays until the next song starts', () => {
     fire('playing');
     fire('timeupdate', { currentTime: 2 });
     assert.deepEqual(state.told.at(-1), ['recording', 'a']);
+});
+
+test('the panel always names the next step and offers it as a button', () => {
+    const rows = new Map();
+    const at = session => {
+        const { headline, action, warn } = recorderStatus({ rows, news: null, ...session });
+        return [headline, action, warn];
+    };
+    const [first, none] = at({ step: 1 });
+    assert.match(first, /^Step 1 of 3/);
+    assert.equal(none, '');
+    assert.equal(recorderStatus({ rows, news: null, step: 1 }).progress, 'Loading the songs…');
+
+    rows.set('a', { title: 'One', length: 60, state: 'waiting' });
+    assert.match(at({ step: 2 })[0], /^Step 2 of 3/);
+    assert.equal(at({ step: 2 })[1], 'Share sound');
+    assert.match(at({ step: 3 })[0], /^Step 3 of 3/);
+    assert.equal(at({ step: 3 })[1], '');
+    assert.deepEqual(at({ step: 1, error: 'No answer.' }), ['No answer.', 'Try again', true]);
+    assert.equal(at({ step: 3, news: ['late', 'a'], restart: true })[1], 'Restart this song');
+    assert.equal(at({ step: 3, news: ['late', 'a'], restart: false })[1], '');
+});
+
+test('songs are recorded in whatever order they play', async () => {
+    const { state, fire, finish } = player();
+    for (const id of ['c', 'a', 'b']) {
+        state.id = id;
+        fire('emptied', { currentTime: 0, ended: false });
+        fire('play');
+        fire('playing');
+        fire('timeupdate', { currentTime: 2 });
+        await finish(100);
+    }
+    assert.deepEqual(state.saved.map(take => take.id), ['c', 'a', 'b']);
+});
+
+test('a song that is already playing is recorded after it rewinds to the start', async () => {
+    for (const events of [['playing'], []]) {   // some seeks resume without a playing event
+        const { state, fire, finish } = player();
+        fire('seeking', { currentTime: 0, paused: false });
+        events.forEach(name => fire(name));
+        state.time = 0.5;
+        fire('timeupdate', { currentTime: 0.3 });
+        fire('timeupdate', { currentTime: 2 });
+        await finish(180);
+        assert.equal(state.saved.length, 1);
+        assert.equal(state.saved[0].lead, events.length ? 0 : 0.2);
+    }
+    // Rewinding a paused song records nothing until it plays.
+    const { state, fire } = player();
+    fire('seeking', { currentTime: 0, paused: true });
+    assert.deepEqual(state.log, []);
+    fire('play', { paused: false });
+    assert.deepEqual(state.log, ['start']);
 });
 
 test('restarting a song from zero gives a clean take, and joining halfway gives none', async () => {
