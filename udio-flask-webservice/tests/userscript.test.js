@@ -68,6 +68,24 @@ test('an album lists only your own songs, with their position on the album', asy
     assert.ok(!JSON.stringify([...songs.values()]).includes('.m4a'));
 });
 
+test('a playlist is the album of the songs that have none', async () => {
+    const own = { id: 'real', name: 'Real album', image_url: 'https://cdn.example/real.jpeg' };
+    const songs = ['a', 'b', 'c'].map(id => ({ ...clip, id, albums: [], action_config: mine }));
+    songs[1].albums = [own];
+    const pages = {
+        '/playlist/list': Object.assign(page(songs), { cover: 'https://cdn.example/list.jpeg' }),
+        '/album/real': page([{ ...clip, id: 'x' }, { ...clip, id: 'y' }, songs[1], { ...clip, id: 'z' }])
+    };
+    const details = song => [song.album, song.track_number, song.track_total, song.album_image_url];
+    const found = await sunoSongs({ kind: 'playlist', id: 'list', name: 'Mix' }, async path => pages[path]);
+    assert.deepEqual(details(found.get('a')), ['Mix', 1, 3, 'https://cdn.example/list.jpeg']);
+    assert.deepEqual(details(found.get('b')), ['Real album', 3, 4, own.image_url]);
+    assert.deepEqual(details(found.get('c')), ['Mix', 3, 3, 'https://cdn.example/list.jpeg']);
+
+    const unnamed = await sunoSongs({ kind: 'playlist', id: 'list' }, async path => pages[path]);
+    assert.deepEqual(details(unnamed.get('a')), ['Suno', undefined, undefined, '']);
+});
+
 test('a single song finds its album, and still works without one', async () => {
     const song = { ...clip, albums: [{ id: 'album', name: 'Mine' }], action_config: mine };
     const load = async path => {

@@ -39,6 +39,8 @@ While recording, the panel shows what is happening: the current song and positio
 
 Songs are saved as MP3 in `Music/Suno/<album>` in your home folder, with track number and total, album, year, genre, description, lyrics and the song's own artwork. The album cover is saved next to them as `folder.jpg`, for players that show one picture per album. An existing file is never replaced; a second take gets a number.
 
+When you record a playlist, songs that are on an album are saved with that album. Songs without one are saved as if the playlist were their album, with its name, cover and order.
+
 - Recording runs in real time. You can use other tabs meanwhile.
 - A song is only saved if it plays from start to end. Skipping, seeking or changing the volume in Suno's player discards it. Play it again to record it. Pausing is fine, and so is changing the system volume.
 - The result is a new MP3 of what you hear, not Suno's original file.

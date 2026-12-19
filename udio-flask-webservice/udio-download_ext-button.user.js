@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Add Download Button to Udio and Flow Music Song Pages
 // @namespace    http://tampermonkey.net/
-// @version      0.18.0
+// @version      0.19.0
 // @description  Download and tag Udio, Riffusion and Flow Music songs and Flow Music playlists, and record and tag your own Suno songs while they play.
 // @match        https://suno.com/*
 // @match        https://www.suno.com/*
@@ -160,14 +160,16 @@
         };
     }
 
-    // load(path) returns the songs embedded in a Suno page, in page order.
-    async function sunoSongs({ kind, id }, load) {
+    // load(path) returns the songs embedded in a Suno page, in page order, and the
+    // page's cover. Songs without an album belong to the playlist they are played from.
+    async function sunoSongs({ kind, id, name }, load) {
         const clips = await load(`/${kind}/${id}`);
+        const playlist = kind === 'playlist' && name ? { id, name, image_url: clips.cover } : undefined;
         const orders = new Map();
         const songs = new Map();
         for (const clip of clips) {
             if (!isOwnSong(clip) || (kind === 'song' && clip.id !== id)) continue;
-            const album = clip.albums?.find(a => a.id === id) || clip.albums?.[0];
+            const album = clip.albums?.find(a => a.id === id) || clip.albums?.[0] || playlist;
             if (album && !orders.has(album.id)) {
                 // The track number is optional, so an unreadable album is not an error.
                 const tracks = album.id === id ? clips : await load('/album/' + album.id).catch(() => []);
@@ -501,7 +503,8 @@
     async function sunoPage(path) {
         const response = await fetch(path);
         if (!response.ok) throw new Error(`Could not load the song details (HTTP ${response.status}).`);
-        return pageRecords(new DOMParser().parseFromString(await response.text(), 'text/html').scripts);
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+        return Object.assign(pageRecords(doc.scripts), { cover: meta(doc, 'og:image') });
     }
 
     function openRecorder(stream) {
@@ -710,7 +713,8 @@
             rows: new Map(), step: 1, news: null, error: '', at: 0, length: 0, level: 0,
             quiet: false, restart: false, over: false, folder: ''
         };
-        session.update = sunoPanel(document.querySelector('main h1')?.textContent || 'Suno', session, {
+        const name = document.querySelector('main h1')?.textContent.trim();
+        session.update = sunoPanel(name || 'Suno', session, {
             close() {
                 if (suno.stop) return suno.stop();
                 session.over = true;
@@ -719,7 +723,7 @@
             },
             act: () => session.restart ? session.replay() : toggleSuno(current)
         });
-        session.songs = sunoSongs(current, sunoPage).then(songs => {
+        session.songs = sunoSongs({ ...current, name }, sunoPage).then(songs => {
             for (const [id, { title, length }] of songs) session.rows.set(id, { title, length, state: 'waiting' });
             session.tracks = [...songs.values()];
             introduce(session);
