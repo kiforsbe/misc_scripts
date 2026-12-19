@@ -30,7 +30,7 @@ FFmpeg and FFprobe are used for video cover fallback. Genre detection for remote
 
 Suno's page data holds no readable audio file: its links are placeholders or scrambled streams, which this tool does not decode. Instead, the script records the sound of the tab while your songs play, using Chrome's own tab sharing. It only records songs that you made.
 
-1. Click **Record**, **Record album** or **Record playlist**. A panel opens in the corner of the page and guides you through the steps. A small helper window opens too. Allow popups for Suno if Chrome blocks it, and keep the window open.
+1. Click **Record**, **Record album** or **Record playlist**. A panel opens in the corner of the page and guides you through the steps. A small helper window opens too. It shows the folder your songs will be saved in, the album, and the details of each song that end up in its tags. Allow popups for Suno if Chrome blocks it, and keep the window open.
 2. Click **Share sound** in the panel or on the page, then share the tab with **Also share tab audio** turned on.
 3. Play your songs in any order, or let Suno play the next one. A song that is already playing starts again from the top, so that all of it is recorded.
 Recording stops after the last one.

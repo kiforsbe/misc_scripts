@@ -1,45 +1,152 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
 <title>Suno recorder</title>
 <style>
-    body { font: 16px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 1.5rem auto; padding: 0 1rem; }
-    li { margin: .4rem 0; overflow-wrap: anywhere; }
-    .error { color: #b00020; }
+    :root { color-scheme: light dark; --line: #d4d4d8; --soft: #52525b; --box: #eef4ff; --accent: #2563eb; --good: #15803d; --bad: #b00020; }
+    @media (prefers-color-scheme: dark) {
+        :root { --line: #3f3f46; --soft: #a1a1aa; --box: #172033; --accent: #60a5fa; --good: #4ade80; --bad: #fca5a5; }
+    }
+    body { font: 15px/1.45 system-ui, sans-serif; max-width: 44rem; margin: 1.25rem auto; padding: 0 1rem; overflow-wrap: anywhere; }
+    h1 { font-size: 1.4rem; margin: 0 0 .75rem; }
+    h2 { font-size: 1.1rem; margin: 0; }
+    p { margin: .75rem 0; }
+    img { object-fit: cover; border-radius: 6px; background: var(--line); flex: none; }
+    .folder { padding: .6rem .9rem; background: var(--box); border-left: 4px solid var(--accent); }
+    .folder span { display: block; font-family: ui-monospace, Consolas, monospace; font-size: .9rem; }
+    .album { display: flex; gap: .9rem; align-items: center; margin-top: 1.25rem; }
+    .soft { color: var(--soft); font-size: .87rem; }
+    ol { list-style: none; margin: .75rem 0 0; padding: 0; }
+    li { display: flex; gap: .7rem; padding: .55rem 0; border-top: 1px solid var(--line); }
+    .number { width: 1.6rem; text-align: right; color: var(--soft); font-variant-numeric: tabular-nums; }
+    .song { flex: 1; min-width: 0; }
+    .style { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+    .status { width: 7.5rem; text-align: right; font-size: .87rem; }
+    [data-state=recording] .status { font-weight: 600; }
+    [data-state=saved] .status { color: var(--good); }
+    [data-state=failed] .status { color: var(--bad); }
 </style>
 <h1>Suno recorder</h1>
-<p>Keep this window open while you record. Go back to Suno and click <b>Share sound</b>.</p>
-<ol id="songs"></ol>
+<div class="folder">
+    <b>Your recordings are saved in</b>
+    <div id="folders"><span>{{ root }}</span></div>
+</div>
+<p id="hint" role="status">Keep this window open while you record. Go back to Suno and click <b>Share sound</b>.</p>
+<main id="albums"></main>
 <script>
     const SUNO = ['https://suno.com', 'https://www.suno.com'];
+    const hint = document.getElementById('hint');
+    const STATES = { recording: 'Recording…', paused: 'Paused', dropped: 'Play again' };
+    const rows = new Map();
     let queue = Promise.resolve();
 
+    function add(parent, tag, className = '', text = '') {
+        const element = document.createElement(tag);
+        element.className = className;
+        element.textContent = text;
+        return parent.appendChild(element);
+    }
+
+    function picture(parent, url, size) {
+        const image = add(parent, 'img');
+        image.width = image.height = size;
+        image.alt = '';
+        if (url?.startsWith('https://')) image.src = url;
+    }
+
+    const clock = seconds => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+    const different = values => [...new Set(values.filter(Boolean))].join(', ');
+
+    function setStatus(track, state, text) {
+        const row = rows.get(track.canonical);
+        if (!row) return;
+        row.item.dataset.state = state;
+        row.status.textContent = text;
+    }
+
+    // Everything listed here is also what ends up in the tags of the saved files.
+    function showSongs(songs) {
+        const main = document.getElementById('albums');
+        main.replaceChildren();
+        rows.clear();
+        for (const [name, tracks] of Map.groupBy(songs, song => song.album)) {
+            const head = add(main, 'div', 'album');
+            picture(head, tracks[0].album_image_url || tracks[0].image_url, 96);
+            const about = add(head, 'div');
+            add(about, 'h2', '', name);
+            add(about, 'div', 'soft', [different(tracks.map(t => t.artist)), different(tracks.map(t => t.year)),
+                tracks.length + (tracks.length === 1 ? ' song' : ' songs'),
+                clock(tracks.reduce((sum, t) => sum + (t.length || 0), 0))].filter(Boolean).join(' · '));
+            const list = add(main, 'ol');
+            for (const track of tracks) {
+                const item = add(list, 'li');
+                add(item, 'span', 'number', track.track_number || '');
+                picture(item, track.image_url, 44);
+                const song = add(item, 'div', 'song');
+                add(song, 'div', '', track.title);
+                add(song, 'div', 'soft', [track.length && clock(track.length), track.lyrics ? 'With lyrics' : 'No lyrics']
+                    .filter(Boolean).join(' · '));
+                if (track.description) add(song, 'div', 'soft style', track.description).title = track.description;
+                rows.set(track.canonical, { item, song, status: add(item, 'span', 'status', 'Waiting') });
+            }
+        }
+    }
+
+    async function showFolders(songs) {
+        const response = await fetch('/api/recording-folders', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ albums: songs.map(song => song.album) })
+        });
+        if (!response.ok) return [];
+        const { folders } = await response.json();
+        const box = document.getElementById('folders');
+        box.replaceChildren();
+        for (const folder of folders) add(box, 'span', '', folder);
+        return folders;
+    }
+
     async function save({ track, audio }) {
+        setStatus(track, 'saving', 'Saving…');
         const body = new FormData();
         body.append('track', JSON.stringify(track));
         body.append('audio', audio, 'song.webm');
         const response = await fetch('/api/recording', { method: 'POST', body });
         const result = await response.json().catch(() => ({ error: 'The helper failed (HTTP ' + response.status + ').' }));
         if (!response.ok) throw new Error(result.error);
-        return result.saved;
+        return result;
     }
 
     window.addEventListener('message', ({ origin, source, data }) => {
-        if (!SUNO.includes(origin) || !(data?.audio instanceof Blob)) return;
-        const row = document.createElement('li');
-        const status = document.createElement('span');
-        status.textContent = 'saving…';
-        row.append(data.track.title + ' — ', status);
-        document.getElementById('songs').append(row);
-        // One at a time: genre detection is slow and uses a lot of memory.
-        queue = queue.then(() => save(data)).then(path => {
-            status.textContent = 'saved as ' + path;
-            source.postMessage({ downloadExt: data.id, saved: path }, origin);
-        }, error => {
-            status.className = 'error';
-            status.textContent = 'failed: ' + error.message;
-            source.postMessage({ downloadExt: data.id, error: error.message }, origin);
-        });
+        if (!SUNO.includes(origin)) return;
+        if (data?.songs?.length) {
+            // Sent at the start, so the folder and details are known before recording.
+            showSongs(data.songs);
+            showFolders(data.songs).then(folders => source.postMessage({ downloadExt: 'folders', folders }, origin));
+        } else if (STATES[data?.state]) {
+            setStatus({ canonical: data.song }, data.state, STATES[data.state]);
+        } else if (typeof data?.recording === 'boolean') {
+            for (const { item, status } of rows.values()) {
+                if (item.dataset.state === 'recording' || item.dataset.state === 'paused') {
+                    item.dataset.state = '';
+                    status.textContent = 'Waiting';
+                }
+            }
+            hint.textContent = data.recording ? 'Recording is on. Keep this window open until your last song is saved.'
+                : 'Recording has stopped. You can close this window once nothing says “Saving…”.';
+        } else if (data?.audio instanceof Blob) {
+            setStatus(data.track, 'queued', 'Recorded');
+            // One at a time: genre detection is slow and uses a lot of memory.
+            queue = queue.then(() => save(data)).then(({ saved, genre }) => {
+                setStatus(data.track, 'saved', 'Saved');
+                const row = rows.get(data.track.canonical);
+                if (row) add(row.song, 'div', 'soft', [genre, saved.split(/[\\/]/).pop()].filter(Boolean).join(' · '));
+                source.postMessage({ downloadExt: data.id, saved }, origin);
+            }, error => {
+                setStatus(data.track, 'failed', 'Failed: ' + error.message);
+                source.postMessage({ downloadExt: data.id, error: error.message }, origin);
+            });
+        }
     });
     window.opener?.postMessage({ downloadExt: 'ready' }, '*');
 </script>

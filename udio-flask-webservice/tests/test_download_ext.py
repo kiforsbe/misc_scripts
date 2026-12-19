@@ -163,6 +163,18 @@ class TestRecordings(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn(b"['https://suno.com', 'https://www.suno.com']", page.data)
 
+    def test_window_names_the_folders_before_recording(self):
+        root = Path('music', 'Suno')
+        with patch.object(service, 'RECORDINGS', root):
+            self.assertIn(str(root).encode(), self.client.get('/suno').data)
+            ask = lambda albums, headers=LOCAL: self.client.post(
+                '/api/recording-folders', headers=headers, json={'albums': albums})
+            self.assertEqual(ask(['A/B', 'Mix', 'A/B']).json, {'folders': [str(root / 'A-B'), str(root / 'Mix')]})
+            self.assertEqual(ask(['Mix'], {'Origin': 'https://suno.com'}).status_code, 403)
+            for bad in (None, 'Mix', [1]):
+                self.assertEqual(ask(bad).status_code, 400)
+        self.assertFalse(root.exists())
+
     def test_damaged_artwork_is_left_out(self):
         damaged = b'\x89PNG\r\n\x1a\n' + bytes(64)
         with self.assertLogs(level='ERROR'):
@@ -190,12 +202,15 @@ class TestRecordings(unittest.TestCase):
                 image = BytesIO()
                 Image.new('RGB', (40, 40), colour).save(image, 'PNG')
                 art[f'https://cdn.example/{name}'] = image.getvalue()
-            track = {**song('One'), 'album': 'A/B', 'track_number': 2, 'track_total': 9,
+            track = {**song('One'), 'album': 'A/B', 'track_number': 2, 'track_total': 9, 'genre': 'Swing',
                      'image_url': 'https://cdn.example/song', 'album_image_url': 'https://cdn.example/album', 'lead': 0.4, 'duration': 2, 'volume': 0.1}
             with patch.object(service.requests, 'get', side_effect=lambda url, **_: media(art[url])):
                 first = self.post(track, source.read_bytes())
                 second = self.post(track, source.read_bytes())
             self.assertEqual((first.status_code, second.status_code), (200, 200), first.data)
+            self.assertEqual(first.json['genre'], 'Swing')
+            announced = self.client.post('/api/recording-folders', headers=LOCAL, json={'albums': ['A/B']}).json
+            self.assertEqual(str(Path(first.json['saved']).parent), announced['folders'][0])
             names = sorted(str(path.relative_to(folder)) for path in Path(folder).rglob('*.mp3'))
             self.assertEqual(names, [str(Path('A-B', '02 - Artist - One (2).mp3')), str(Path('A-B', '02 - Artist - One.mp3'))])
             saved = Path(folder, 'A-B', '02 - Artist - One.mp3')

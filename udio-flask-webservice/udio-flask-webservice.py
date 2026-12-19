@@ -300,6 +300,7 @@ def tag_track(path, track, number=None, total=None):
         except Exception as error:
             logging.warning("Genre classification failed: %s", error)
 
+    track['genre'] = genre  # The recorder window shows what was detected.
     year = str(track.get('year') or '')
     cover, original = build_cover_art_variants(get_cover(track))
     metadata = AudioMetadata(
@@ -397,9 +398,13 @@ def is_number(value, low, high=math.inf):
     return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
 
 
+def album_folder(album):
+    return RECORDINGS / safe_name(album or 'Suno')
+
+
 def new_file(track, number):
     """Keep every take, because Suno often gives two songs the same title."""
-    folder = RECORDINGS / safe_name(track.get('album') or 'Suno')
+    folder = album_folder(track.get('album'))
     folder.mkdir(parents=True, exist_ok=True)
     base = (f'{number:02} - ' if number else '') + song_name(track)
     path, copy = folder / (base + '.mp3'), 2
@@ -418,14 +423,29 @@ def save_album_cover(path, url):
 @app.get('/suno')
 def suno_window():
     """Receive recordings from a Suno page. Ad blockers stop it from calling this helper itself."""
-    return render_template('suno.html')
+    return render_template('suno.html', root=str(RECORDINGS))
+
+
+def from_helper_window():
+    origin = request.headers.get('Origin', '')
+    return origin == request.host_url.rstrip('/') and urlsplit(origin).hostname in ('localhost', '127.0.0.1')
+
+
+@app.post('/api/recording-folders')
+def recording_folders():
+    """Say where the songs of these albums will be saved, without creating anything."""
+    if not from_helper_window():
+        return {'error': 'Only the helper window can ask for folders.'}, 403
+    albums = request.get_json().get('albums')
+    if not isinstance(albums, list) or not all(isinstance(album, str) for album in albums):
+        return {'error': 'Invalid albums.'}, 400
+    return {'folders': list(dict.fromkeys(str(album_folder(album)) for album in albums))}
 
 
 @app.post('/api/recording')
 def save_recording():
     """Trim, level and tag a song that the userscript recorded on a Suno page."""
-    origin = request.headers.get('Origin', '')
-    if origin != request.host_url.rstrip('/') or urlsplit(origin).hostname not in ('localhost', '127.0.0.1'):
+    if not from_helper_window():
         return {'error': 'Only the helper window can save recordings.'}, 403
     try:
         track = json.loads(request.form['track'])
@@ -464,7 +484,7 @@ def save_recording():
         path = new_file(track, number)
         shutil.move(output, path)
         save_album_cover(path.with_name('folder.jpg'), track.get('album_image_url'))
-    return {'saved': str(path)}, 200
+    return {'saved': str(path), 'genre': track.get('genre')}, 200
 
 
 if __name__ == '__main__':

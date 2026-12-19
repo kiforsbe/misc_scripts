@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Add Download Button to Udio and Flow Music Song Pages
 // @namespace    http://tampermonkey.net/
-// @version      0.17.1
+// @version      0.18.0
 // @description  Download and tag Udio, Riffusion and Flow Music songs and Flow Music playlists, and record and tag your own Suno songs while they play.
 // @match        https://suno.com/*
 // @match        https://www.suno.com/*
@@ -532,7 +532,7 @@
         };
         Object.assign(session, { step: 1, error: '' });
         suno.ready = false;
-        suno.helper = window.open(HELPER + '/suno', 'download-ext-suno', 'popup,width=560,height=480');
+        suno.helper = window.open(HELPER + '/suno', 'download-ext-suno', 'popup,width=680,height=760');
         if (!suno.helper) return fail('Chrome blocked the helper window. Allow popups for Suno.');
         showSuno('Opening helper…');
         session.update();
@@ -547,14 +547,29 @@
         if (origin !== HELPER || !suno.helper || source !== suno.helper) return;
         if (data?.downloadExt === 'ready') {
             suno.ready = true;
-            if (!suno.session || suno.stop) return;
+            if (!suno.session) return;
+            introduce(suno.session);
+            if (suno.stop) return;
             Object.assign(suno.session, { step: 2, error: '' });
             showSuno('Share sound');
             suno.session.update();
             return;
         }
+        if (data?.downloadExt === 'folders') {
+            if (!suno.session || !data.folders.length) return;
+            suno.session.folder = data.folders.join('\n');
+            suno.session.update();
+            return;
+        }
         suno.replies.get(data?.downloadExt)?.(data);
         suno.replies.delete(data?.downloadExt);
+    }
+
+    // Needs both the song list and the helper window, which can be ready in either order.
+    function introduce({ tracks }) {
+        if (!tracks?.length || !suno.ready || suno.helper.closed) return;
+        suno.helper.postMessage({ songs: tracks }, HELPER);
+        if (suno.stop) suno.helper.postMessage({ recording: true }, HELPER);
     }
 
     function saveSuno(track, audio) {
@@ -594,7 +609,7 @@
         li[data-state=failed] b, li[data-state=dropped] b { color: #fbbf24; }
         li span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
         li b { font-weight: 500; white-space: nowrap; }
-        small { display: block; margin-top: 8px; color: #a1a1aa; overflow-wrap: anywhere; }`;
+        small { white-space: pre-line; display: block; margin-top: 8px; color: #a1a1aa; overflow-wrap: anywhere; }`;
     const STATES = {
         waiting: 'Waiting', recording: 'Recording', paused: 'Paused', saving: 'Saving…',
         saved: 'Saved', failed: 'Failed', dropped: 'Play again'
@@ -656,7 +671,7 @@
             set(progress, session.over ? status.progress.split(' · ')[0] : status.progress);
             done.style.width = status.done * 100 + '%';
             set(button, session.over ? 'Close' : session.step < 3 ? 'Cancel' : 'Stop recording');
-            set(folder, session.folder ? 'Folder: ' + session.folder : '');
+            set(folder, session.folder ? 'Saving to: ' + session.folder : '');
             for (const [id, row] of session.rows) {
                 if (!items.has(id)) {
                     const added = add(list, 'li');
@@ -706,6 +721,8 @@
         });
         session.songs = sunoSongs(current, sunoPage).then(songs => {
             for (const [id, { title, length }] of songs) session.rows.set(id, { title, length, state: 'waiting' });
+            session.tracks = [...songs.values()];
+            introduce(session);
             session.update();
             return songs;
         });
@@ -750,6 +767,7 @@
                 wanted: id => songs.has(id),
                 tell(...news) {
                     session.news = news;
+                    suno.helper.postMessage({ song: songs.get(news[1])?.canonical, state: news[0] }, HELPER);
                     const row = rows.get(news[1]);
                     if (row && ['recording', 'paused', 'saving', 'dropped'].includes(news[0])) {
                         row.state = news[0];
@@ -764,7 +782,7 @@
                     const row = rows.get(id);
                     try {
                         const path = await saveSuno({ ...song, ...take }, blob);
-                        session.folder = path.replace(/[\\/][^\\/]*$/, '');
+                        session.folder ||= path.replace(/[\\/][^\\/]*$/, '');
                         Object.assign(row, { state: 'saved', note: '' });
                     } catch (error) {
                         // No alert here, because it would also stop the next song.
@@ -778,6 +796,7 @@
             });
             suno.stop = () => {
                 suno.stop = suno.session = null;
+                suno.helper.postMessage({ recording: false }, HELPER);
                 stopTakes();
                 clearInterval(timer);
                 meter.close();
@@ -797,6 +816,7 @@
             };
             Object.assign(session, { step: 3, error: '' });
             showSuno('Stop recording');
+            suno.helper.postMessage({ recording: true }, HELPER);
             update();
             // Take a song that is already on from the top, so all of it is recorded.
             if (audio.currentTime > 0) audio.currentTime = 0;
